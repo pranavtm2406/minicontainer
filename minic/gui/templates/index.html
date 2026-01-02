@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Minic Container Runtime</title>
+    <style>
+        :root {
+            --bg-color: #0f172a;
+            --card-bg: #1e293b;
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --accent: #38bdf8;
+            --accent-hover: #0ea5e9;
+            --code-bg: #0f172a;
+            --border: #334155;
+        }
+
+        body {
+            font-family: 'Inter', system-ui, -apple-system, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-primary);
+            margin: 0;
+            padding: 2rem;
+            line-height: 1.6;
+        }
+
+        .container {
+            max_width: 800px;
+            margin: 0 auto;
+        }
+
+        header {
+            margin-bottom: 2rem;
+            text-align: center;
+        }
+
+        h1 {
+            font-size: 2.5rem;
+            margin: 0;
+            background: linear-gradient(to right, var(--accent), #818cf8);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .card {
+            background-color: var(--card-bg);
+            border-radius: 1rem;
+            padding: 2rem;
+            border: 1px solid var(--border);
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
+            margin-bottom: 2rem;
+        }
+
+        .form-group {
+            margin-bottom: 1.5rem;
+        }
+
+        label {
+            display: block;
+            margin-bottom: 0.5rem;
+            color: var(--text-secondary);
+            font-size: 0.875rem;
+            font-weight: 500;
+        }
+
+        input[type="text"] {
+            width: 100%;
+            padding: 0.75rem;
+            background-color: var(--bg-color);
+            border: 1px solid var(--border);
+            border-radius: 0.5rem;
+            color: var(--text-primary);
+            box-sizing: border-box;
+            /* crucial for padding */
+            transition: border-color 0.2s;
+        }
+
+        input[type="text"]:focus {
+            outline: none;
+            border-color: var(--accent);
+        }
+
+        button {
+            background-color: var(--accent);
+            color: var(--bg-color);
+            border: none;
+            padding: 0.75rem 1.5rem;
+            border-radius: 0.5rem;
+            font-weight: 600;
+            cursor: pointer;
+            width: 100%;
+            transition: background-color 0.2s;
+        }
+
+        button:hover {
+            background-color: var(--accent-hover);
+        }
+
+        button:disabled {
+            opacity: 0.7;
+            cursor: not-allowed;
+        }
+
+        .output-area {
+            background-color: var(--code-bg);
+            padding: 1rem;
+            border-radius: 0.5rem;
+            font-family: 'Fira Code', monospace;
+            white-space: pre-wrap;
+            border: 1px solid var(--border);
+            min-height: 100px;
+            color: #e2e8f0;
+        }
+
+        .loading {
+            display: none;
+            text-align: center;
+            margin-top: 1rem;
+            color: var(--text-secondary);
+        }
+
+        .badges {
+            display: flex;
+            gap: 0.5rem;
+            justify-content: center;
+            margin-top: 0.5rem;
+        }
+
+        .badge {
+            background: rgba(56, 189, 248, 0.1);
+            color: var(--accent);
+            padding: 0.25rem 0.75rem;
+            border-radius: 9999px;
+            font-size: 0.75rem;
+            font-weight: 600;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <header>
+            <h1>Minic Runtime</h1>
+            <div class="badges">
+                <span class="badge">Namespace Isolation</span>
+                <span class="badge">Cgroups v2</span>
+                <span class="badge">Pivot Root</span>
+            </div>
+            <p style="color: var(--text-secondary); margin-top: 1rem;">
+                A lightweight container runtime built in C for OS Lab.
+            </p>
+        </header>
+
+        <div style="text-align: right; margin-bottom: 1rem;">
+            <a href="/dashboard" style="color: var(--accent); text-decoration: none; font-weight: 600;">View Dashboard
+                &rarr;</a>
+        </div>
+
+        <div class="form-group">
+            <label for="cmd">Command to Execute</label>
+            <input type="text" id="cmd" placeholder="e.g., ps aux, ls -la /" value="ps aux">
+        </div>
+
+        <div class="form-group">
+            <label for="mem_limit">Memory Limit</label>
+            <input type="text" id="mem_limit" placeholder="e.g., 50M" value="50M">
+        </div>
+
+        <div class="form-group">
+            <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
+                <input type="checkbox" id="background"> Run in Background
+            </label>
+        </div>
+
+        <button onclick="runContainer()" id="runBtn">Run Container</button>
+        <div class="loading" id="loading">Running container...</div>
+    </div>
+
+    <div class="card">
+        <label>Output</label>
+        <div class="output-area" id="output"> Waiting for command... </div>
+    </div>
+    </div>
+
+    <script>
+        async function runContainer() {
+            const cmd = document.getElementById('cmd').value;
+            const mem_limit = document.getElementById('mem_limit').value;
+            const btn = document.getElementById('runBtn');
+            const loading = document.getElementById('loading');
+            const output = document.getElementById('output');
+
+            btn.disabled = true;
+            loading.style.display = 'block';
+            output.textContent = 'Running...';
+
+            try {
+                const background = document.getElementById('background').checked;
+
+                const formData = new FormData();
+                formData.append('cmd', cmd);
+                formData.append('mem_limit', mem_limit);
+                formData.append('background', background);
+
+                const response = await fetch('/run', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                const data = await response.json();
+
+                if (response.ok) {
+                    if (data.id) {
+                        output.textContent = `[BACKGROUND] Container started successfully.\nID: ${data.id}\nPID: ${data.pid}\n\nGo to Dashboard to monitor.`;
+                    } else if (data.stderr) {
+                        output.textContent = `[STDOUT]\n${data.stdout}\n\n[STDERR]\n${data.stderr}`;
+                    } else {
+                        output.textContent = data.stdout || "Command executed successfully with no output.";
+                    }
+                } else {
+                    output.textContent = `Error: ${data.error}`;
+                }
+            } catch (err) {
+                output.textContent = `Network Error: ${err.message}`;
+            } finally {
+                btn.disabled = false;
+                loading.style.display = 'none';
+            }
+        }
+    </script>
+</body>
+
+</html>

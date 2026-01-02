@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Minic Dashboard</title>
+    <style>
+        :root {
+            --bg-color: #0f172a;
+            --card-bg: #1e293b;
+            --text-primary: #f8fafc;
+            --text-secondary: #94a3b8;
+            --accent: #38bdf8;
+            --accent-hover: #0ea5e9;
+            --danger: #ef4444;
+            --border: #334155;
+        }
+
+        body {
+            font-family: 'Inter', system-ui, -apple-system, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-primary);
+            margin: 0;
+            padding: 2rem;
+            line-height: 1.6;
+        }
+
+        .container {
+            max_width: 1000px;
+            margin: 0 auto;
+        }
+
+        header {
+            margin-bottom: 2rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        h1 {
+            color: var(--accent);
+            margin: 0;
+        }
+
+        a {
+            color: var(--text-secondary);
+            text-decoration: none;
+            transition: color 0.2s;
+        }
+
+        a:hover {
+            color: var(--text-primary);
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            background-color: var(--card-bg);
+            border-radius: 0.5rem;
+            overflow: hidden;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+        }
+
+        th,
+        td {
+            padding: 1rem;
+            text-align: left;
+            border-bottom: 1px solid var(--border);
+        }
+
+        th {
+            background-color: rgba(0, 0, 0, 0.2);
+            color: var(--text-secondary);
+            font-weight: 600;
+        }
+
+        td {
+            color: var(--text-primary);
+        }
+
+        .btn-stop {
+            background-color: var(--danger);
+            color: white;
+            border: none;
+            padding: 0.5rem 1rem;
+            border-radius: 0.25rem;
+            cursor: pointer;
+            font-size: 0.875rem;
+            transition: opacity 0.2s;
+        }
+
+        .btn-stop:hover {
+            opacity: 0.9;
+        }
+
+        .stat-bar {
+            background-color: #334155;
+            height: 6px;
+            border-radius: 3px;
+            margin-top: 5px;
+            overflow: hidden;
+        }
+
+        .stat-fill {
+            height: 100%;
+            background-color: var(--accent);
+            width: 0%;
+            transition: width 0.5s ease;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <header>
+            <h1>Active Containers</h1>
+            <a href="/">&larr; Back to Runner</a>
+        </header>
+
+        <div id="container-list">
+            <!-- Populated by JS -->
+            <div style="text-align: center; color: var(--text-secondary);">Loading...</div>
+        </div>
+    </div>
+
+    <script>
+        function formatBytes(bytes, decimals = 2) {
+            if (!+bytes) return '0 Bytes';
+            const k = 1024;
+            const dm = decimals < 0 ? 0 : decimals;
+            const sizes = ['Bytes', 'KiB', 'MiB', 'GiB'];
+            const i = Math.floor(Math.log(bytes) / Math.log(k));
+            return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
+        }
+
+        async function fetchContainers() {
+            try {
+                const res = await fetch('/containers');
+                const data = await res.json();
+                renderTables(data.active, data.history);
+
+                // Fetch stats for active containers
+                data.active.forEach(c => fetchStats(c.id));
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        async function fetchStats(id) {
+            try {
+                const res = await fetch(`/stats/${id}`);
+                const data = await res.json();
+                const el = document.getElementById(`mem-${id}`);
+                const bar = document.getElementById(`bar-${id}`);
+                if (el) {
+                    el.textContent = formatBytes(data.memory_bytes);
+                    const pct = Math.min((data.memory_bytes / (100 * 1024 * 1024)) * 100, 100);
+                    bar.style.width = `${pct}%`;
+                }
+            } catch (e) {
+                // ignore
+            }
+        }
+
+        async function stopContainer(id) {
+            if (!confirm('Are you sure you want to stop this container?')) return;
+            try {
+                await fetch(`/stop/${id}`, { method: 'POST' });
+                fetchContainers();
+            } catch (e) {
+                alert('Failed to stop');
+            }
+        }
+
+        function renderTables(active, history) {
+            const list = document.getElementById('container-list');
+
+            let html = '';
+
+            // Active Section
+            html += '<h2 style="color: var(--accent); margin-top: 0;">Running</h2>';
+            if (active.length === 0) {
+                html += '<div style="padding: 1rem; color: var(--text-secondary); background: var(--card-bg); border-radius: 0.5rem; margin-bottom: 2rem;">No active containers.</div>';
+            } else {
+                html += `
+                <table style="margin-bottom: 2rem;">
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th>PID</th>
+                            <th>Command</th>
+                            <th>Memory Usage</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>`;
+                active.forEach(c => {
+                    html += `
+                        <tr>
+                            <td><span style="font-family: monospace;">${c.id}</span></td>
+                            <td>${c.pid}</td>
+                            <td><code style="background: rgba(0,0,0,0.2); padding: 2px 5px; border-radius: 3px;">${c.cmd}</code></td>
+                            <td style="width: 200px;">
+                                <div id="mem-${c.id}">...</div>
+                                <div class="stat-bar"><div class="stat-fill" id="bar-${c.id}"></div></div>
+                            </td>
+                            <td>
+                                <button class="btn-stop" onclick="stopContainer('${c.id}')">Stop</button>
+                            </td>
+                        </tr>`;
+                });
+                html += '</tbody></table>';
+            }
+
+            // History Section
+            html += '<h2 style="color: var(--text-secondary);">History (Last 10)</h2>';
+            if (!history || history.length === 0) {
+                html += '<div style="padding: 1rem; color: var(--text-secondary); background: var(--card-bg); border-radius: 0.5rem;">No history yet.</div>';
+            } else {
+                html += `
+                <table>
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th>PID</th>
+                            <th>Command</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody>`;
+                history.forEach(c => {
+                    html += `
+                        <tr style="opacity: 0.7;">
+                            <td><span style="font-family: monospace;">${c.id}</span></td>
+                            <td>${c.pid}</td>
+                            <td><code style="background: rgba(0,0,0,0.2); padding: 2px 5px; border-radius: 3px;">${c.cmd}</code></td>
+                            <td>${c.status}</td>
+                        </tr>`;
+                });
+                html += '</tbody></table>';
+            }
+
+            list.innerHTML = html;
+        }
+
+        // Poll every 2 seconds
+        fetchContainers();
+        setInterval(fetchContainers, 2000);
+    </script>
+</body>
+
+</html>
