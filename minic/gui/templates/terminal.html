@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Minic Term</title>
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.1.0/css/xterm.css" />
+    <link
+        href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&family=Inter:wght@400;600&display=swap"
+        rel="stylesheet">
+    <style>
+        :root {
+            --bg-color: #0f172a;
+            --term-bg: #1e293b;
+            --accent: #3b82f6;
+            --text-primary: #f1f5f9;
+            --text-secondary: #94a3b8;
+            --success: #22c55e;
+            --error: #ef4444;
+        }
+
+        body {
+            background-color: var(--bg-color);
+            color: var(--text-primary);
+            font-family: 'Inter', sans-serif;
+            margin: 0;
+            padding: 2rem;
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+            box-sizing: border-box;
+        }
+
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 1.5rem;
+        }
+
+        h1 {
+            margin: 0;
+            font-weight: 600;
+            font-size: 1.5rem;
+            letter-spacing: -0.025em;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        h1::before {
+            content: '';
+            display: block;
+            width: 12px;
+            height: 12px;
+            background: var(--accent);
+            border-radius: 50%;
+            box-shadow: 0 0 10px var(--accent);
+        }
+
+        .controls {
+            display: flex;
+            gap: 1rem;
+            align-items: center;
+        }
+
+        button {
+            padding: 0.5rem 1rem;
+            background: var(--accent);
+            color: white;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+            font-family: 'Inter', sans-serif;
+            font-weight: 500;
+            transition: all 0.2s ease;
+            box-shadow: 0 4px 6px -1px rgba(59, 130, 246, 0.5);
+        }
+
+        button:hover {
+            background: #2563eb;
+            transform: translateY(-1px);
+        }
+
+        button:active {
+            transform: translateY(0);
+        }
+
+        .status {
+            font-size: 0.875rem;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 10px;
+            border-radius: 20px;
+            background: rgba(255, 255, 255, 0.05);
+            font-weight: 500;
+        }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--text-secondary);
+        }
+
+        .connected .status-dot {
+            background: var(--success);
+            box-shadow: 0 0 8px var(--success);
+        }
+
+        .disconnected .status-dot {
+            background: var(--error);
+        }
+
+        .connected {
+            color: var(--success);
+        }
+
+        .disconnected {
+            color: var(--error);
+        }
+
+        #terminal-wrapper {
+            flex: 1;
+            position: relative;
+            background: var(--term-bg);
+            padding: 1rem;
+            border-radius: 12px;
+            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.3), 0 10px 10px -5px rgba(0, 0, 0, 0.2);
+            overflow: hidden;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
+
+        /* Make sure xterm fills the container */
+        #terminal-container {
+            width: 100%;
+            height: 100%;
+        }
+
+        /* Scrollbar styling */
+        .xterm-viewport::-webkit-scrollbar {
+            width: 10px;
+        }
+
+        .xterm-viewport::-webkit-scrollbar-track {
+            background: var(--term-bg);
+        }
+
+        .xterm-viewport::-webkit-scrollbar-thumb {
+            background: #475569;
+            border-radius: 5px;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="header">
+        <h1>Minic Runtime Environment</h1>
+        <div class="controls">
+            <div id="status" class="status disconnected">
+                <span class="status-dot"></span>
+                <span id="status-text">Disconnected</span>
+            </div>
+            <button onclick="startSession()">Restart Session</button>
+        </div>
+    </div>
+
+    <div id="terminal-wrapper">
+        <div id="terminal-container"></div>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.6.1/socket.io.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xterm@5.1.0/lib/xterm.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.7.0/lib/xterm-addon-fit.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/xterm-addon-web-links@0.8.0/lib/xterm-addon-web-links.min.js"></script>
+
+    <script>
+        const socket = io();
+        let term;
+        let fitAddon;
+        const statusEl = document.getElementById('status');
+        const statusText = document.getElementById('status-text');
+
+        function updateStatus(connected) {
+            if (connected) {
+                statusEl.classList.remove('disconnected');
+                statusEl.classList.add('connected');
+                statusText.textContent = 'System Online';
+            } else {
+                statusEl.classList.remove('connected');
+                statusEl.classList.add('disconnected');
+                statusText.textContent = 'Disconnected';
+            }
+        }
+
+        socket.on('connect', () => {
+            updateStatus(true);
+            if (!term) {
+                // Initial start
+                startSession();
+            }
+        });
+
+        socket.on('disconnect', () => {
+            updateStatus(false);
+        });
+
+        socket.on('output', (data) => {
+            if (term) term.write(data.data);
+        });
+
+        socket.on('exit', () => {
+            if (term) term.write('\r\n\x1b[31m[Process terminated]\x1b[0m\r\n');
+        });
+
+        function initTerminal() {
+            if (term) {
+                term.dispose();
+            }
+
+            const container = document.getElementById('terminal-container');
+            container.innerHTML = '';
+
+            term = new Terminal({
+                cursorBlink: true,
+                fontSize: 15,
+                fontFamily: '"JetBrains Mono", monospace',
+                lineHeight: 1.2,
+                theme: {
+                    background: '#1e293b',
+                    foreground: '#f1f5f9',
+                    cursor: '#3b82f6',
+                    selectionBackground: 'rgba(59, 130, 246, 0.3)',
+                    black: '#000000',
+                    red: '#ef4444',
+                    green: '#22c55e',
+                    yellow: '#eab308',
+                    blue: '#3b82f6',
+                    magenta: '#d946ef',
+                    cyan: '#06b6d4',
+                    white: '#ffffff',
+                    brightBlack: '#64748b',
+                    brightRed: '#f87171',
+                    brightGreen: '#4ade80',
+                    brightYellow: '#fde047',
+                    brightBlue: '#60a5fa',
+                    brightMagenta: '#e879f9',
+                    brightCyan: '#22d3ee',
+                    brightWhite: '#ffffff'
+                }
+            });
+
+            fitAddon = new FitAddon.FitAddon();
+            term.loadAddon(fitAddon);
+
+            // Allow clickable links
+            // term.loadAddon(new WebLinksAddon.WebLinksAddon());
+
+            term.open(container);
+
+            // Delay fit slightly to ensure DOM is ready
+            setTimeout(() => {
+                fitAddon.fit();
+                resizeRemote();
+            }, 100);
+
+            term.onData(data => {
+                socket.emit('input', { data: data });
+            });
+
+            // Handle window resize
+            window.addEventListener('resize', () => {
+                fitAddon.fit();
+                resizeRemote();
+            });
+        }
+
+        function resizeRemote() {
+            if (term && socket) {
+                socket.emit('resize', {
+                    cols: term.cols,
+                    rows: term.rows
+                });
+            }
+        }
+
+        function startSession() {
+            initTerminal();
+            // Wait for terminal init
+            setTimeout(() => {
+                socket.emit('start_terminal', {
+                    cmd: '/bin/sh',
+                    cols: term.cols,
+                    rows: term.rows
+                });
+                term.focus();
+                term.write('\x1b[34m[Initializing Minic Environment...]\x1b[0m\r\n');
+            }, 200);
+        }
+    </script>
+</body>
+
+</html>

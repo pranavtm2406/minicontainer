@@ -11,9 +11,19 @@
 #include <time.h>
 
 #define STACK_SIZE (1024 * 1024)
+#define MAX_ARGS 64
 
-// Structure to pass arguments to the child process
-
+// Helper to tokenize command string
+int parse_command(char *cmd_str, char **argv) {
+    int count = 0;
+    char *token = strtok(cmd_str, " ");
+    while (token != NULL && count < MAX_ARGS - 1) {
+        argv[count++] = token;
+        token = strtok(NULL, " ");
+    }
+    argv[count] = NULL;
+    return count;
+}
 
 int main(int argc, char *argv[]) {
     struct child_config config = {0};
@@ -26,6 +36,7 @@ int main(int argc, char *argv[]) {
     srand(time(NULL));
     snprintf(container_id, sizeof(container_id), "ctr-%d", rand() % 10000);
     config.id = container_id;
+    config.hostname = container_id; // Default hostname to ID
 
     // Parse arguments
     struct option long_options[] = {
@@ -57,8 +68,12 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
-    // Parse command string into argv
-    char *new_argv[] = { "/bin/sh", "-c", cmd_string, NULL };
+    // Parse command string into argv directly
+    // This supports "ps aux" or "/bin/sh" without forced wrapping
+    char *new_argv[MAX_ARGS];
+    // We need a writable copy of cmd_string for strtok
+    char *cmd_copy = strdup(cmd_string);
+    parse_command(cmd_copy, new_argv);
     config.argv = new_argv;
 
     printf("Starting minic container: %s\n", container_id);
@@ -151,10 +166,9 @@ int main(int argc, char *argv[]) {
     waitpid(child_pid, NULL, 0);
     printf("Container terminated.\n");
 
-    // Cleanup Network (host side veth is auto-deleted when child dies/ns destroys, but good practice)
-    // cleanup_cgroups(container_id);
     cleanup_cgroups(container_id);
     free(stack);
+    free(cmd_copy);
 
     return EXIT_SUCCESS;
 }

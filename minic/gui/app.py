@@ -1,190 +1,162 @@
-from flask import Flask, render_template, request, jsonify, redirect, url_for
+import eventlet
+eventlet.monkey_patch()
+
+from flask import Flask, render_template, request, jsonify
+from flask_socketio import SocketIO, emit, disconnect
 import subprocess
 import os
-import time
+import pty
+import select
+import termios
+import struct
+import fcntl
 import signal
-import re
 
 app = Flask(__name__)
+app.config['SECRET_KEY'] = 'secret!'
+socketio = SocketIO(app, async_mode='eventlet')
 
 # Config
-MINIC_BINARY = os.path.abspath(os.path.join(os.path.dirname(__file__), '../minic'))
-ROOTFS_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), '../images/alpine'))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MINIC_BINARY = os.path.abspath(os.path.join(BASE_DIR, '../minic'))
+ROOTFS_PATH = os.path.abspath(os.path.join(BASE_DIR, '../images/alpine'))
 
-# Global State (In-memory for simplicity)
-# List of dicts: { 'id': 'ctr-123', 'pid': 1234, 'cmd': '...', 'status': 'running' }
-# List of dicts: { 'id': 'ctr-123', 'pid': 1234, 'cmd': '...', 'status': 'running'|'stopped' }
-containers = []
-history = []
+# Store pty fds per session
+# session_id -> { 'fd': int, 'pid': int }
+sessions = {}
 
 @app.route('/')
 def index():
-    return render_template('index.html')
+    return render_template('terminal.html')
 
-@app.route('/dashboard')
-def dashboard():
-    return render_template('dashboard.html')
+@app.route('/health')
+def health():
+    return jsonify({'status': 'ok'})
 
-@app.route('/containers')
-def list_containers():
-    global containers, history
-    active_containers = []
-    
-    # Check status of each container
-    for c in containers:
+@socketio.on('connect')
+def handle_connect():
+    print(f"Client connected: {request.sid}")
+
+@socketio.on('disconnect')
+def handle_disconnect():
+    print(f"Client disconnected: {request.sid}")
+    cleanup_session(request.sid)
+
+def cleanup_session(sid):
+    if sid in sessions:
         try:
-            # Check if process exists
-            if os.path.exists(f"/proc/{c['pid']}"):
-                active_containers.append(c)
-            else:
-                # It died, move to history
-                c['status'] = 'stopped'
-                history.insert(0, c) # Add to top
+            fd = sessions[sid]['fd']
+            pid = sessions[sid]['pid']
+            os.close(fd)
+            # Kill the process group to ensure minic and its child are gone
+            os.kill(pid, signal.SIGTERM)
         except:
             pass
-            
-    containers = active_containers
-    # Limit history to 10 items
-    if len(history) > 10:
-        history = history[:10]
-        
-    return jsonify({'active': containers, 'history': history})
+        del sessions[sid]
 
-@app.route('/stats/<container_id>')
-def stats(container_id):
-    # Read cgroup stats
-    # Path: /sys/fs/cgroup/minic/<id>/memory.current
-    path = f"/sys/fs/cgroup/minic/{container_id}/memory.current"
-    mem_usage = 0
+def read_and_forward_pty_output(sid, fd):
+    """Reads from PTY master and sends to client via websocket"""
+    print(f"Started reading PTY for {sid}")
     try:
-        with open(path, 'r') as f:
-            mem_usage = int(f.read().strip())
-    except:
-        pass # maybe stopped
-    return jsonify({'memory_bytes': mem_usage})
-
-@app.route('/stop/<container_id>', methods=['POST'])
-def stop_container(container_id):
-    global containers
-    target = next((c for c in containers if c['id'] == container_id), None)
-    if target:
-        # Kill command
-        # sudo kill <PID> triggers cleanup in main.c
-        subprocess.run(["sudo", "kill", str(target['pid'])])
-        return jsonify({'success': True})
-    return jsonify({'error': 'Not found'}), 404
-
-import threading
-
-def stream_logs(process, container_id):
-    """Reads stdout/stderr from background process and prints to console"""
-    try:
-        # Read line by line
-        for line in iter(process.stdout.readline, ''):
-            print(f"[{container_id} STDOUT] {line.strip()}")
-        
-        # If stdout closes, check stderr
-        err = process.stderr.read()
-        if err:
-            print(f"[{container_id} STDERR] {err.strip()}")
+        while True:
+            # Wait for data to be available
+            # 0.1s timeout to check if session still exists
+            r, _, _ = select.select([fd], [], [], 0.1)
+            if fd in r:
+                try:
+                    data = os.read(fd, 1024)
+                    if not data:
+                        break # EOF
+                    socketio.emit('output', {'data': data.decode('utf-8', errors='ignore')}, room=sid)
+                except OSError:
+                    break
             
+            # Check if session killed
+            if sid not in sessions:
+                break
     except Exception as e:
-        print(f"Error streaming logs for {container_id}: {e}")
+        print(f"Error reading PTY: {e}")
+    finally:
+        socketio.emit('exit', {}, room=sid)
 
-@app.route('/run', methods=['POST'])
-def run_container():
-    cmd = request.form.get('cmd', 'sh')
-    mem_limit = request.form.get('mem_limit', '100M')
-    background = request.form.get('background') == 'true'
+@socketio.on('start_terminal')
+def start_terminal(data):
+    sid = request.sid
+    if sid in sessions:
+        return
     
-    if not cmd:
-        return jsonify({'error': 'Command is required'}), 400
+    cmd = data.get('cmd', '/bin/sh')
+    cols = data.get('cols', 80)
+    rows = data.get('rows', 24)
 
-    command = [
-        "sudo", MINIC_BINARY,
-        "--rootfs", ROOTFS_PATH,
-        "--cmd", cmd,
-        "--mem-limit", mem_limit
-    ]
-    
-    if background:
-        # Run asynchronously
+    # Fork PTY
+    # pid = 0 (child), pid > 0 (parent)
+    pid, fd = pty.fork()
+
+    if pid == 0:
+        # Child process: Exec minic
+        # We need to set window size here or parent can do it
+        # Environment
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        
+        # Prepare valid args
+        # minic will run "/bin/sh -c <cmd>"
+        # If we want an interactive shell, we pass "/bin/sh" or "bash"
+        if os.geteuid() != 0:
+             print("Error: Server must be run as root to create containers.")
+             os._exit(1)
+
+        argv = [
+            MINIC_BINARY,
+            "--rootfs", ROOTFS_PATH,
+            "--cmd", cmd, 
+            "--mem-limit", "200M" # Default limit
+        ]
+        
         try:
-            process = subprocess.Popen(
-                command, 
-                stdout=subprocess.PIPE, 
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1 # Line buffered
-            )
-            
-            # Read first few lines carefully to get ID/PID
-            container_id = None
-            pid = None
-            
-            # We must read from stdout without blocking forever
-            # But the C app prints ID immediately.
-            start_time = time.time()
-            initial_output = []
-            
-            while time.time() - start_time < 3:
-                line = process.stdout.readline()
-                if not line: break
-                initial_output.append(line)
-                print(f"[Init Log] {line.strip()}")
-                
-                m_id = re.search(r'Starting minic container: (ctr-\d+)', line)
-                if m_id: container_id = m_id.group(1)
-                
-                m_pid = re.search(r'Container started with PID: (\d+)', line)
-                if m_pid: 
-                    pid = int(m_pid.group(1))
-                    break 
-            
-            if container_id and pid:
-                containers.append({
-                    'id': container_id,
-                    'pid': pid,
-                    'cmd': cmd,
-                    'status': 'running'
-                })
-                
-                # Start a thread to keep consuming the logs so the pipe doesn't fill up
-                # and so we can see output in the terminal
-                t = threading.Thread(target=stream_logs, args=(process, container_id))
-                t.daemon = True
-                t.start()
-                
-                return jsonify({'success': True, 'id': container_id, 'pid': pid})
-            else:
-                # Failed to capture ID/PID
-                # Consume rest of stderr
-                err = process.stderr.read()
-                full_log = "".join(initial_output)
-                return jsonify({
-                    'error': 'Failed to start background container (Could not retrieve ID/PID)', 
-                    'stderr': err,
-                    'stdout': full_log
-                }), 500
-
+            # Execute minic directly
+            os.execvpe(argv[0], argv, env)
         except Exception as e:
-            return jsonify({'error': str(e)}), 500
-
+            print(f"Failed to exec: {e}")
+            os._exit(1)
     else:
-        # Foreground mode (blocking)
+        # Parent process (Flask/eventlet)
+        sessions[sid] = {'fd': fd, 'pid': pid}
+        
+        # Set initial window size
+        set_winsize(fd, rows, cols)
+        
+        # Start background task to read output
+        socketio.start_background_task(target=read_and_forward_pty_output, sid=sid, fd=fd)
+
+@socketio.on('input')
+def handle_input(data):
+    sid = request.sid
+    if sid in sessions:
+        fd = sessions[sid]['fd']
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
-            return jsonify({
-                'stdout': result.stdout,
-                'stderr': result.stderr,
-                'returncode': result.returncode
-            })
-        except subprocess.TimeoutExpired:
-            return jsonify({'error': 'Command timed out'}), 504
-        except Exception as e:
-            return jsonify({'error': str(e)}), 500
+            os.write(fd, data['data'].encode('utf-8'))
+        except OSError:
+            pass
+
+@socketio.on('resize')
+def handle_resize(data):
+    sid = request.sid
+    if sid in sessions:
+        fd = sessions[sid]['fd']
+        set_winsize(fd, data['rows'], data['cols'])
+
+def set_winsize(fd, rows, cols):
+    try:
+        winsize = struct.pack("HHHH", rows, cols, 0, 0)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
+    except:
+        pass
 
 if __name__ == '__main__':
     if not os.path.exists(ROOTFS_PATH):
-        print(f"Warning: Rootfs not found at {ROOTFS_PATH}. Run setup_rootfs.sh first.")
-    app.run(debug=True, host='0.0.0.0', port=5000)
+        print(f"[Warn] Rootfs not found at {ROOTFS_PATH}")
+    
+    print("Starting Web Terminal Server on port 5000...")
+    socketio.run(app, debug=True, host='0.0.0.0', port=5000)

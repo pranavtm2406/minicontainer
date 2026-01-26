@@ -1,4 +1,4 @@
-#!/home/nikhil-nayak/os_el/minic/venv/bin/python3
+#!/home/navaneeth/Desktop/lab/antigravity/os_el/minic/venv/bin/python3
 # -*- coding: utf-8 -*-
 import re
 import sys
